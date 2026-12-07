@@ -1193,7 +1193,15 @@ impl<'a> Elf<'a> {
         sectdata: &[u8],
         writer: &mut W,
     ) -> Result<(), Error> {
-        const PAGE: usize = 0x1000;
+        // The appended read-only PT_LOAD is placed at the granularity of the
+        // binary's largest existing PT_LOAD `p_align`, so it can never share a
+        // 16 KiB / 64 KiB page with the `.bss` tail of an earlier writable
+        // segment. The floor is the machine's largest page size: 64 KiB on
+        // aarch64, whose kernels run 4, 16 or 64 KiB pages whatever alignment
+        // the host declares, and 4 KiB elsewhere.
+        const MIN_PAGE: usize = 0x1000;
+        const MIN_PAGE_AARCH64: usize = 0x1_0000;
+        const EM_AARCH64: u16 = 183;
         // Program/segment header type and flag constants (ELF64).
         const PT_LOAD: u32 = 1;
         const PT_NOTE: u32 = 4;
@@ -1271,9 +1279,16 @@ impl<'a> Elf<'a> {
         }
 
         // Scan existing program headers: find the highest mapped virtual
-        // address (so the note lands above everything), the PT_PHDR entry, and
-        // the first PT_LOAD's `p_vaddr - p_offset` bias.
+        // address (so the note lands above everything), the largest PT_LOAD
+        // alignment, the PT_PHDR entry, and the first PT_LOAD's
+        // `p_vaddr - p_offset` bias.
         let mut max_vaddr_end = 0u64;
+        let min_page = if r16(&data[0x12..0x14]) == EM_AARCH64 {
+            MIN_PAGE_AARCH64
+        } else {
+            MIN_PAGE
+        };
+        let mut max_load_align = min_page as u64;
         let mut pt_phdr_index = None;
         let mut first_load_bias: Option<i64> = None;
         for i in 0..e_phnum {
@@ -1283,8 +1298,12 @@ impl<'a> Elf<'a> {
                 PT_LOAD => {
                     let p_offset = r64(&p[8..16]);
                     let p_vaddr = r64(&p[16..24]);
+                    let p_align = r64(&p[48..56]);
                     let end = p_vaddr.saturating_add(r64(&p[40..48]));
                     max_vaddr_end = max_vaddr_end.max(end);
+                    if p_align.is_power_of_two() {
+                        max_load_align = max_load_align.max(p_align);
+                    }
                     // The kernel derives `AT_PHDR` from the first PT_LOAD's bias
                     // (see below); capture it in program-header order.
                     if first_load_bias.is_none() {
@@ -1299,6 +1318,20 @@ impl<'a> Elf<'a> {
             return Err(Error::InvalidObject("No PT_LOAD segments"));
         }
         let first_load_bias = first_load_bias.unwrap_or(0);
+        // Placement is aligned to `max_load_align` (`page`). The new PT_LOAD's
+        // declared `p_align` (`seg_align`) is clamped when `first_load_bias`
+        // has a smaller power-of-two alignment, so that
+        // `p_vaddr % p_align == p_offset % p_align` always holds alongside
+        // `load_vaddr - new_phoff == first_load_bias`.
+        let page = usize::try_from(max_load_align)
+            .map_err(|_| Error::InvalidObject("PT_LOAD alignment out of range"))?;
+        let seg_align = if first_load_bias == 0 {
+            page
+        } else {
+            let tz = (first_load_bias.unsigned_abs().trailing_zeros() as usize)
+                .min(usize::BITS as usize - 1);
+            page.min(1usize << tz).max(1)
+        };
 
         let note = build_elf_note_payload(name, sectdata);
 
@@ -1317,14 +1350,47 @@ impl<'a> Elf<'a> {
         // so the resulting vaddr still clears every existing segment.
         let new_phnum = e_phnum + 2;
         let phdr_table_size = new_phnum * e_phentsize;
-        let mut new_phoff = align_up(data.len(), PAGE);
-        // Keep the note's vaddr past the last mapped page (including .bss).
-        let min_load_vaddr = align_up(max_vaddr_end as usize, PAGE) as i64;
-        if new_phoff as i64 + first_load_bias < min_load_vaddr {
-            // `min_load_vaddr` and `first_load_bias` are both page-aligned, so
-            // the adjusted `new_phoff` stays page-aligned (and past EOF).
-            new_phoff = (min_load_vaddr - first_load_bias) as usize;
+        // The placement follows the host's own `p_align` and `p_memsz`, so
+        // compute it with checked arithmetic and reject a host that would put
+        // the note beyond the largest buffer this process can hold, instead of
+        // panicking in the allocation below.
+        let too_large = || Error::InvalidObject("ELF layout too large");
+        let max_len = isize::MAX as usize;
+        let checked_align_up = |value: usize, align: usize| -> Option<usize> {
+            if align <= 1 {
+                Some(value)
+            } else {
+                value.checked_add(align - 1).map(|v| v & !(align - 1))
+            }
+        };
+        let mut new_phoff = checked_align_up(data.len(), seg_align)
+            .filter(|&off| off <= max_len)
+            .ok_or_else(too_large)?;
+        // Keep the note's vaddr past the last mapped page (including .bss) at
+        // the binary's largest PT_LOAD page granularity.
+        let min_load_vaddr = usize::try_from(max_vaddr_end)
+            .ok()
+            .and_then(|end| checked_align_up(end, page))
+            .filter(|&vaddr| vaddr <= max_len)
+            .ok_or_else(too_large)? as i64;
+        let biased_phoff = (new_phoff as i64)
+            .checked_add(first_load_bias)
+            .ok_or_else(too_large)?;
+        if biased_phoff < min_load_vaddr {
+            // `min_load_vaddr` is `page`-aligned (hence `seg_align`-aligned) and
+            // `first_load_bias` is `seg_align`-aligned, so the adjusted
+            // `new_phoff` stays `seg_align`-aligned (and past EOF).
+            new_phoff = min_load_vaddr
+                .checked_sub(first_load_bias)
+                .and_then(|off| usize::try_from(off).ok())
+                .ok_or_else(too_large)?;
         }
+        new_phoff
+            .checked_add(phdr_table_size)
+            .and_then(|end| end.checked_add(note.len()))
+            .and_then(|end| end.checked_add(4))
+            .filter(|&end| end <= max_len)
+            .ok_or_else(too_large)?;
         let note_file_off = align_up(new_phoff + phdr_table_size, 4);
         let load_vaddr = (new_phoff as i64 + first_load_bias) as u64;
         let note_vaddr = load_vaddr + (note_file_off - new_phoff) as u64;
@@ -1372,7 +1438,7 @@ impl<'a> Elf<'a> {
             load_vaddr,
             region_filesz,
             region_filesz,
-            PAGE as u64,
+            seg_align as u64,
         ));
         table.extend_from_slice(&make_phdr(
             PT_NOTE,
@@ -1474,7 +1540,7 @@ impl<'a> Elf<'a> {
             w64(&mut phdr_sh[16..24], load_vaddr); // sh_addr
             w64(&mut phdr_sh[24..32], new_phoff as u64); // sh_offset
             w64(&mut phdr_sh[32..40], (note_file_off - new_phoff) as u64); // sh_size
-            w64(&mut phdr_sh[48..56], PAGE as u64); // sh_addralign
+            w64(&mut phdr_sh[48..56], seg_align as u64); // sh_addralign
             sht.extend_from_slice(&phdr_sh);
 
             // The allocated SHT_NOTE section keeps the note reachable through the
@@ -1813,5 +1879,408 @@ mod tests {
             Some(fvf_dataoff + expected_shift as u32),
             "LC_FUNCTION_VARIANT_FIXUPS dataoff was not shifted"
         );
+    }
+
+    // Regression tests for the page alignment of the PT_LOAD that
+    // `Elf::append` adds: it must not share a page with an existing segment at
+    // the largest page size the binary can be loaded with.
+    const EM_X86_64: u16 = 62;
+    const EM_AARCH64: u16 = 183;
+
+    fn build_synthetic_elf64(
+        e_machine: u16,
+        base_vaddr: u64,
+        pt_load_align: u64,
+        rw_memsz: u64,
+        with_phdr_and_sections: bool,
+    ) -> Vec<u8> {
+        const PT_LOAD: u32 = 1;
+        const PT_PHDR: u32 = 6;
+        const PF_X: u32 = 1;
+        const PF_W: u32 = 2;
+        const PF_R: u32 = 4;
+        const SHT_STRTAB: u32 = 3;
+        const EHDR_SIZE: usize = 64;
+        const PHENT_SIZE: usize = 56;
+        const SHENT_SIZE: usize = 64;
+
+        let phnum: u16 = if with_phdr_and_sections { 3 } else { 2 };
+        let text_filesz: u64 = 0x1800;
+        let rw_offset: u64 = 0x1800;
+        let rw_vaddr: u64 = base_vaddr + pt_load_align.max(0x2000) + rw_offset;
+        let rw_filesz: u64 = 0x400;
+
+        let mut buf = vec![0u8; (rw_offset + rw_filesz) as usize];
+        let write_phdr = |out: &mut [u8],
+                          p_type: u32,
+                          p_flags: u32,
+                          p_offset: u64,
+                          p_vaddr: u64,
+                          p_filesz: u64,
+                          p_memsz: u64,
+                          p_align: u64| {
+            out[0..4].copy_from_slice(&p_type.to_le_bytes());
+            out[4..8].copy_from_slice(&p_flags.to_le_bytes());
+            out[8..16].copy_from_slice(&p_offset.to_le_bytes());
+            out[16..24].copy_from_slice(&p_vaddr.to_le_bytes());
+            out[24..32].copy_from_slice(&p_vaddr.to_le_bytes());
+            out[32..40].copy_from_slice(&p_filesz.to_le_bytes());
+            out[40..48].copy_from_slice(&p_memsz.to_le_bytes());
+            out[48..56].copy_from_slice(&p_align.to_le_bytes());
+        };
+
+        let mut ph_cursor = EHDR_SIZE;
+        if with_phdr_and_sections {
+            let phdr_bytes = u64::from(phnum) * PHENT_SIZE as u64;
+            write_phdr(
+                &mut buf[ph_cursor..ph_cursor + PHENT_SIZE],
+                PT_PHDR,
+                PF_R,
+                EHDR_SIZE as u64,
+                base_vaddr + EHDR_SIZE as u64,
+                phdr_bytes,
+                phdr_bytes,
+                8,
+            );
+            ph_cursor += PHENT_SIZE;
+        }
+        write_phdr(
+            &mut buf[ph_cursor..ph_cursor + PHENT_SIZE],
+            PT_LOAD,
+            PF_R | PF_X,
+            0,
+            base_vaddr,
+            text_filesz,
+            text_filesz,
+            pt_load_align,
+        );
+        ph_cursor += PHENT_SIZE;
+        write_phdr(
+            &mut buf[ph_cursor..ph_cursor + PHENT_SIZE],
+            PT_LOAD,
+            PF_R | PF_W,
+            rw_offset,
+            rw_vaddr,
+            rw_filesz,
+            rw_memsz,
+            pt_load_align,
+        );
+
+        let (e_shoff, e_shentsize, e_shnum, e_shstrndx) = if with_phdr_and_sections {
+            let shstr_off = buf.len() as u64;
+            let shstrtab = b"\0.shstrtab\0";
+            buf.extend_from_slice(shstrtab);
+            while buf.len() % 8 != 0 {
+                buf.push(0);
+            }
+            let shoff = buf.len() as u64;
+            buf.extend_from_slice(&[0u8; SHENT_SIZE]);
+            let mut sh = [0u8; SHENT_SIZE];
+            sh[0..4].copy_from_slice(&1u32.to_le_bytes());
+            sh[4..8].copy_from_slice(&SHT_STRTAB.to_le_bytes());
+            sh[24..32].copy_from_slice(&shstr_off.to_le_bytes());
+            sh[32..40].copy_from_slice(&(shstrtab.len() as u64).to_le_bytes());
+            sh[48..56].copy_from_slice(&1u64.to_le_bytes());
+            buf.extend_from_slice(&sh);
+            (shoff, SHENT_SIZE as u16, 2u16, 1u16)
+        } else {
+            (0, 0, 0, 0)
+        };
+
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        let e_type: u16 = if base_vaddr == 0 { 3 } else { 2 }; // ET_DYN / ET_EXEC
+        buf[16..18].copy_from_slice(&e_type.to_le_bytes());
+        buf[18..20].copy_from_slice(&e_machine.to_le_bytes());
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[24..32].copy_from_slice(&(base_vaddr + 0x1000).to_le_bytes());
+        buf[32..40].copy_from_slice(&(EHDR_SIZE as u64).to_le_bytes());
+        buf[40..48].copy_from_slice(&e_shoff.to_le_bytes());
+        buf[52..54].copy_from_slice(&(EHDR_SIZE as u16).to_le_bytes());
+        buf[54..56].copy_from_slice(&(PHENT_SIZE as u16).to_le_bytes());
+        buf[56..58].copy_from_slice(&phnum.to_le_bytes());
+        buf[58..60].copy_from_slice(&e_shentsize.to_le_bytes());
+        buf[60..62].copy_from_slice(&e_shnum.to_le_bytes());
+        buf[62..64].copy_from_slice(&e_shstrndx.to_le_bytes());
+        buf
+    }
+
+    fn assert_elf_pt_loads_disjoint_at_max_align(
+        bytes: &[u8],
+        expected_max_align: u64,
+        expected_appended_align: u64,
+        expect_phdr_and_sections: bool,
+        label: &str,
+    ) {
+        const PT_LOAD: u32 = 1;
+        const PT_NOTE: u32 = 4;
+        const PT_PHDR: u32 = 6;
+
+        let r16 = |off: usize| u16::from_le_bytes(bytes[off..off + 2].try_into().unwrap());
+        let r32 = |off: usize| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        let r64 = |off: usize| u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+
+        let e_phoff = r64(0x20) as usize;
+        let e_shoff = r64(0x28) as usize;
+        let e_phentsize = r16(0x36) as usize;
+        let e_phnum = r16(0x38) as usize;
+        let e_shentsize = r16(0x3a) as usize;
+        let e_shnum = r16(0x3c) as usize;
+        let e_shstrndx = r16(0x3e) as usize;
+
+        let mut loads = Vec::new();
+        let mut pt_phdr = None;
+        let mut notes = Vec::new();
+        for i in 0..e_phnum {
+            let off = e_phoff + i * e_phentsize;
+            let entry = (
+                r32(off),
+                r64(off + 8),
+                r64(off + 16),
+                r64(off + 32),
+                r64(off + 40),
+                r64(off + 48),
+            );
+            match entry.0 {
+                PT_LOAD => loads.push(entry),
+                PT_PHDR => pt_phdr = Some(entry),
+                PT_NOTE => notes.push(entry),
+                _ => {}
+            }
+        }
+
+        let max_align = loads
+            .iter()
+            .map(|l| l.5)
+            .filter(|a| a.is_power_of_two())
+            .max()
+            .unwrap_or(0x1000)
+            .max(0x1000);
+        assert_eq!(max_align, expected_max_align, "{label}: max_align");
+
+        let mask = max_align - 1;
+        let mut ranges: Vec<(u64, u64, u64, u64)> = loads
+            .iter()
+            .filter(|l| l.4 > 0)
+            .map(|l| {
+                if l.5 > 1 {
+                    assert_eq!(
+                        l.2 % l.5,
+                        l.1 % l.5,
+                        "{label}: p_vaddr % p_align != p_offset % p_align"
+                    );
+                }
+                (l.2 & !mask, (l.2 + l.4 + mask) & !mask, l.2, l.2 + l.4)
+            })
+            .collect();
+        ranges.sort_by_key(|r| r.0);
+        for w in ranges.windows(2) {
+            assert!(
+                w[0].1 <= w[1].0,
+                "{label}: PT_LOAD ({:#x}..{:#x} -> {:#x}..{:#x}) overlaps ({:#x}..{:#x} -> {:#x}..{:#x}) at page size {max_align:#x}",
+                w[0].2, w[0].3, w[0].0, w[0].1, w[1].2, w[1].3, w[1].0, w[1].1
+            );
+        }
+
+        let first_bias = loads[0].2 as i64 - loads[0].1 as i64;
+        let appended = loads
+            .iter()
+            .copied()
+            .find(|l| l.1 == e_phoff as u64)
+            .expect("appended PT_LOAD at e_phoff");
+        assert_eq!(
+            appended.5, expected_appended_align,
+            "{label}: appended p_align"
+        );
+        assert_eq!(
+            appended.2 as i64 - appended.1 as i64,
+            first_bias,
+            "{label}: AT_PHDR first_load_bias"
+        );
+
+        if expect_phdr_and_sections {
+            assert!(pt_phdr.is_some(), "{label}: output dropped PT_PHDR");
+            assert!(
+                e_shoff != 0 && e_shnum > 0,
+                "{label}: output dropped the section table"
+            );
+        }
+        if let Some(phdr) = pt_phdr {
+            assert_eq!(phdr.1, appended.1, "{label}: PT_PHDR p_offset");
+            assert_eq!(phdr.2, appended.2, "{label}: PT_PHDR p_vaddr");
+            assert_eq!(
+                phdr.3,
+                (e_phnum * e_phentsize) as u64,
+                "{label}: PT_PHDR p_filesz"
+            );
+        }
+
+        let note = notes
+            .iter()
+            .copied()
+            .find(|n| n.1 >= appended.1 && n.1 + n.3 <= appended.1 + appended.3)
+            .expect("PT_NOTE inside appended PT_LOAD");
+        assert_eq!(
+            note.2 - appended.2,
+            note.1 - appended.1,
+            "{label}: PT_NOTE delta"
+        );
+
+        if e_shoff != 0 && e_shnum > 0 {
+            let shstr_hdr = e_shoff + e_shstrndx * e_shentsize;
+            let shstr_off = r64(shstr_hdr + 24) as usize;
+            let shstr_len = r64(shstr_hdr + 32) as usize;
+            let shstr = &bytes[shstr_off..shstr_off + shstr_len];
+            let mut saw_phdrs = false;
+            let mut saw_note = false;
+            for i in 0..e_shnum {
+                let off = e_shoff + i * e_shentsize;
+                let idx = r32(off) as usize;
+                let tail = &shstr[idx..];
+                let nul = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+                let name = std::str::from_utf8(&tail[..nul]).unwrap();
+                if name == ".sui.phdrs" {
+                    saw_phdrs = true;
+                    assert_eq!(r64(off + 16), appended.2, "{label}: .sui.phdrs sh_addr");
+                    assert_eq!(r64(off + 24), appended.1, "{label}: .sui.phdrs sh_offset");
+                    assert_eq!(
+                        r64(off + 48),
+                        appended.5,
+                        "{label}: .sui.phdrs sh_addralign"
+                    );
+                } else if name == ".note.sui" {
+                    saw_note = true;
+                    assert_eq!(r64(off + 16), note.2, "{label}: .note.sui sh_addr");
+                    assert_eq!(r64(off + 24), note.1, "{label}: .note.sui sh_offset");
+                    assert_eq!(r64(off + 32), note.3, "{label}: .note.sui sh_size");
+                }
+            }
+            assert!(
+                saw_phdrs && saw_note,
+                "{label}: expected .sui.phdrs and .note.sui sections"
+            );
+        }
+    }
+
+    #[test]
+    fn elf_append_aligns_pt_load_to_max_existing_page_size() {
+        for (label, e_machine, base_vaddr, align, rw_memsz, with_sections, expected_align) in [
+            (
+                "aarch64-pie",
+                EM_AARCH64,
+                0u64,
+                0x10000u64,
+                0x3dd8u64,
+                true,
+                0x10000u64,
+            ),
+            (
+                "aarch64-exec",
+                EM_AARCH64,
+                0x40_0000u64,
+                0x10000u64,
+                0x6ba0u64,
+                false,
+                0x10000u64,
+            ),
+            (
+                "x86_64-pie",
+                EM_X86_64,
+                0u64,
+                0x1000u64,
+                0x1800u64,
+                true,
+                0x1000u64,
+            ),
+        ] {
+            let host = build_synthetic_elf64(e_machine, base_vaddr, align, rw_memsz, with_sections);
+            let mut out = Vec::new();
+            Elf::new(&host)
+                .append("__test", b"test-payload", &mut out)
+                .unwrap();
+            assert_eq!(out[18..20], e_machine.to_le_bytes(), "{label}: e_machine");
+            assert_elf_pt_loads_disjoint_at_max_align(
+                &out,
+                align,
+                expected_align,
+                with_sections,
+                label,
+            );
+        }
+    }
+
+    #[test]
+    fn elf_append_floors_alignment_at_the_machines_largest_page_size() {
+        // A host laid out for 64 KiB pages whose PT_LOADs declare only 4 KiB
+        // alignment. On aarch64 a kernel may still run 16 KiB or 64 KiB pages,
+        // so the appended PT_LOAD must clear the 64 KiB page holding .bss; on
+        // x86_64 the same host keeps the 4 KiB layout.
+        for (label, e_machine, expected_align) in [
+            ("aarch64-4k-align", EM_AARCH64, 0x10000u64),
+            ("x86_64-4k-align", EM_X86_64, 0x1000u64),
+        ] {
+            let mut host = build_synthetic_elf64(e_machine, 0, 0x10000, 0x3dd8, false);
+            for load in 0..2 {
+                let p_align = 64 + load * 56 + 48;
+                host[p_align..p_align + 8].copy_from_slice(&0x1000u64.to_le_bytes());
+            }
+            let mut out = Vec::new();
+            Elf::new(&host)
+                .append("__test", b"test-payload", &mut out)
+                .unwrap();
+            assert_elf_pt_loads_disjoint_at_max_align(
+                &out,
+                expected_align,
+                expected_align,
+                false,
+                label,
+            );
+        }
+    }
+
+    #[test]
+    fn elf_append_handles_smaller_first_load_bias_alignment() {
+        // First PT_LOAD has bias 0x1000 (4 KiB-aligned), second PT_LOAD has
+        // p_align 0x10000. The appended PT_LOAD must clear the 64 KiB page
+        // containing .bss while still satisfying both
+        // `load_vaddr - new_phoff == first_load_bias` and
+        // `p_vaddr % p_align == p_offset % p_align`.
+        let mut host = build_synthetic_elf64(EM_AARCH64, 0x1000, 0x10000, 0x3dd8, false);
+        // Set first PT_LOAD p_align to 0x1000 (so input is valid for bias 0x1000).
+        host[64 + 48..64 + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+        // Keep second PT_LOAD valid for p_align 0x10000:
+        // p_vaddr % 0x10000 == p_offset % 0x10000.
+        let rw_off = u64::from_le_bytes(host[64 + 56 + 8..64 + 56 + 16].try_into().unwrap());
+        let rw_vaddr = 0x10000 + rw_off;
+        host[64 + 56 + 16..64 + 56 + 24].copy_from_slice(&rw_vaddr.to_le_bytes());
+        host[64 + 56 + 24..64 + 56 + 32].copy_from_slice(&rw_vaddr.to_le_bytes());
+
+        let mut out = Vec::new();
+        Elf::new(&host)
+            .append("__test", b"test-payload", &mut out)
+            .unwrap();
+        assert_elf_pt_loads_disjoint_at_max_align(&out, 0x10000, 0x1000, false, "mixed-bias");
+    }
+
+    #[test]
+    fn elf_append_rejects_layouts_too_large_to_write() {
+        // The second PT_LOAD of the stripped fixture starts at byte 64 + 56.
+        let rw = 64 + 56;
+        for (label, field, value) in [
+            ("huge p_align", rw + 48, 1u64 << 63),
+            ("huge p_memsz", rw + 40, 1u64 << 63),
+        ] {
+            let mut host = build_synthetic_elf64(EM_AARCH64, 0, 0x10000, 0x3dd8, false);
+            host[field..field + 8].copy_from_slice(&value.to_le_bytes());
+            let mut out = Vec::new();
+            let result = Elf::new(&host).append("__test", b"test-payload", &mut out);
+            assert!(
+                matches!(result, Err(Error::InvalidObject("ELF layout too large"))),
+                "{label}: expected a layout error"
+            );
+            assert!(out.is_empty(), "{label}: nothing is written on error");
+        }
     }
 }
